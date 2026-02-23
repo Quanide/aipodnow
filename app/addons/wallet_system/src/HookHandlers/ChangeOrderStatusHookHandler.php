@@ -139,6 +139,24 @@ class ChangeOrderStatusHookHandler extends WalletSystemModel {
                     }
                 }
             }
+
+            // Block 3: PayPal payment — add to platform wallet bucket
+            if ($status_to == 'C') {
+                $paypal_processors = array(
+                    'paypal',
+                    'paypal_checkout',
+                    'paypal_commerce_platform',
+                    'paypal_pro',
+                    'paypal_advanced',
+                    'paypal_express',
+                    'payflow_pro',
+                    'paypal_adaptive',
+                );
+                $processor = isset($order_info['payment_method']['processor']) ? $order_info['payment_method']['processor'] : '';
+                if (in_array($processor, $paypal_processors)) {
+                    $this->createPaypalPaymentBucketEntry($order_info);
+                }
+            }
         }
     }
 }

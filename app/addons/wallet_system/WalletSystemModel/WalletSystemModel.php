@@ -1516,6 +1516,105 @@ class WalletSystemModel extends BaseModel {
     }
 
 
+    /**
+     * PayPal 支付成功后，将支付金额增加到平台钱包桶并生成总账记录
+     * @param array $order_info 订单信息
+     * @return bool 是否成功
+     */
+    public function createPaypalPaymentBucketEntry($order_info)
+    {
+        $logPath = 'var/logs/custom_wallet.log';
+        $orderId = $order_info['order_id'];
+
+        // 幂等性检查：防止重复写入
+        $existing = db_get_field(
+            "SELECT txn_id FROM ?:platform_ledger_txn WHERE order_id = ?i AND txn_type = 'paypal_payment' LIMIT 1",
+            $orderId
+        );
+        if (!empty($existing)) {
+            fn_log_event('custom_wallet', $logPath, "createPaypalPaymentBucketEntry: order {$orderId} already processed, skipping.");
+            return true;
+        }
+
+        // 计算支付金额（扣除手续费）
+        if (isset($order_info['payment_surcharge']) && !empty($order_info['payment_surcharge'])) {
+            $payment_amount = $order_info['total'] - $order_info['payment_surcharge'];
+        } else {
+            $payment_amount = $order_info['total'];
+        }
+
+        if ($payment_amount <= 0) {
+            fn_log_event('custom_wallet', $logPath, "createPaypalPaymentBucketEntry: order {$orderId} payment_amount <= 0, skipping.");
+            return false;
+        }
+
+        // 计算分桶
+        $masterId  = 1;
+        $bucketNum = 16;
+        $bucketId  = $order_info['user_id'] % $bucketNum;
+
+        // 金额转换为 0.0001 单位整数
+        $amountInUnit = (int)($payment_amount * 10000);
+
+        // 增加平台钱包分桶金额
+        $bucketResult = $this->increaseBucketAvailableAmount($masterId, $bucketId, $amountInUnit);
+        if (!$bucketResult) {
+            fn_log_event('custom_wallet', $logPath, "createPaypalPaymentBucketEntry: failed to increase bucket for order {$orderId}.");
+            return false;
+        }
+
+        // 生成幂等键和负载哈希
+        $idempotencyKey = md5($orderId . 'paypal_payment' . $order_info['user_id']);
+        $payloadHash    = md5($masterId . $bucketId . $orderId . $amountInUnit);
+
+        // 写入总账（事务保证一致性）
+        db_query("BEGIN");
+        try {
+            $txnId = $this->createLedgerTransaction(
+                'paypal_payment',
+                $idempotencyKey,
+                $payloadHash,
+                $orderId
+            );
+            if (!is_numeric($txnId)) {
+                throw new \Exception('Failed to create ledger transaction for PayPal payment');
+            }
+
+            // 借方分录：PayPal 支付来源
+            $paypalEntryId = $this->createLedgerEntry(
+                $txnId,
+                'paypal_account',
+                $orderId,
+                'debit',
+                $amountInUnit
+            );
+            if (!is_numeric($paypalEntryId)) {
+                throw new \Exception('Failed to create paypal_account ledger entry');
+            }
+
+            // 贷方分录：平台分桶
+            $bucketEntryId = $this->createLedgerEntry(
+                $txnId,
+                'platform_master_bucket',
+                $bucketId,
+                'credit',
+                $amountInUnit
+            );
+            if (!is_numeric($bucketEntryId)) {
+                throw new \Exception('Failed to create platform_master_bucket ledger entry');
+            }
+
+            db_query("COMMIT");
+            fn_log_event('custom_wallet', $logPath, "createPaypalPaymentBucketEntry: order {$orderId} processed successfully. txnId={$txnId}, bucket={$bucketId}, amount={$amountInUnit}.");
+            return true;
+
+        } catch (\Exception $e) {
+            db_query("ROLLBACK");
+            fn_log_event('custom_wallet', $logPath, "createPaypalPaymentBucketEntry: ROLLBACK for order {$orderId}. Error: " . $e->getMessage());
+            return false;
+        }
+    }
+
     function sendWalletMailNotificationForAllUser($data,$email,$name,$credit_total = 0,$debit_total = 0,$total = 0) {
        
         $credit_total = 0;
