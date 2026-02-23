@@ -1,0 +1,11 @@
+.center {
+    display: grid;
+    place-items: center; 
+    text-align: center;
+}
+[class*="control"].icon .ty-btn {
+    background: transparent !important;
+    color: var(--color-primary);
+    box-shadow: none;
+    padding: 0 3px;
+}

@@ -1,0 +1,4 @@
+multivendor_*.zip
+var/
+images/
+config.local.php
