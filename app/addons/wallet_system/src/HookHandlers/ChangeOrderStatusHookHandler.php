@@ -140,7 +140,7 @@ class ChangeOrderStatusHookHandler extends WalletSystemModel {
                 }
             }
 
-            // Block 3: PayPal payment — add to platform wallet bucket
+            // Block 3 & 4: Online payment — add to platform wallet bucket
             if ($status_to == 'C') {
                 $paypal_processors = array(
                     'paypal',
@@ -155,6 +155,8 @@ class ChangeOrderStatusHookHandler extends WalletSystemModel {
                 $processor = isset($order_info['payment_method']['processor']) ? $order_info['payment_method']['processor'] : '';
                 if (in_array($processor, $paypal_processors)) {
                     $this->createPaypalPaymentBucketEntry($order_info);
+                } elseif (!empty($processor)) {
+                    $this->createOnlinePaymentBucketEntry($order_info, $processor);
                 }
             }
         }

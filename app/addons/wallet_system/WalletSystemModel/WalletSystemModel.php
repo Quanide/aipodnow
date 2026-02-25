@@ -1615,6 +1615,109 @@ class WalletSystemModel extends BaseModel {
         }
     }
 
+    /**
+     * 在线支付成功后，将支付金额增加到平台钱包桶并生成总账记录（通用版，适用于非 PayPal 的在线支付处理器）
+     * @param array  $order_info 订单信息
+     * @param string $processor  支付处理器标识（如 stripe、yandex_money 等）
+     * @return bool 是否成功
+     */
+    public function createOnlinePaymentBucketEntry($order_info, $processor)
+    {
+        $logPath  = 'var/logs/custom_wallet.log';
+        $orderId  = $order_info['order_id'];
+        $txnType  = $processor . '_payment';
+        $accountKind = $processor . '_account';
+
+        // 幂等性检查：防止重复写入
+        $existing = db_get_field(
+            "SELECT txn_id FROM ?:platform_ledger_txn WHERE order_id = ?i AND txn_type = ?s LIMIT 1",
+            $orderId,
+            $txnType
+        );
+        if (!empty($existing)) {
+            fn_log_event('custom_wallet', $logPath, "createOnlinePaymentBucketEntry [{$processor}]: order {$orderId} already processed, skipping.");
+            return true;
+        }
+
+        // 计算支付金额（扣除手续费）
+        if (isset($order_info['payment_surcharge']) && !empty($order_info['payment_surcharge'])) {
+            $payment_amount = $order_info['total'] - $order_info['payment_surcharge'];
+        } else {
+            $payment_amount = $order_info['total'];
+        }
+
+        if ($payment_amount <= 0) {
+            fn_log_event('custom_wallet', $logPath, "createOnlinePaymentBucketEntry [{$processor}]: order {$orderId} payment_amount <= 0, skipping.");
+            return false;
+        }
+
+        // 计算分桶
+        $masterId  = 1;
+        $bucketNum = 16;
+        $bucketId  = $order_info['user_id'] % $bucketNum;
+
+        // 金额转换为 0.0001 单位整数
+        $amountInUnit = (int)($payment_amount * 10000);
+
+        // 增加平台钱包分桶金额
+        $bucketResult = $this->increaseBucketAvailableAmount($masterId, $bucketId, $amountInUnit);
+        if (!$bucketResult) {
+            fn_log_event('custom_wallet', $logPath, "createOnlinePaymentBucketEntry [{$processor}]: failed to increase bucket for order {$orderId}.");
+            return false;
+        }
+
+        // 生成幂等键和负载哈希
+        $idempotencyKey = md5($orderId . $txnType . $order_info['user_id']);
+        $payloadHash    = md5($masterId . $bucketId . $orderId . $amountInUnit);
+
+        // 写入总账（事务保证一致性）
+        db_query("BEGIN");
+        try {
+            $txnId = $this->createLedgerTransaction(
+                $txnType,
+                $idempotencyKey,
+                $payloadHash,
+                $orderId
+            );
+            if (!is_numeric($txnId)) {
+                throw new \Exception("Failed to create ledger transaction for {$processor} payment");
+            }
+
+            // 借方分录：在线支付来源
+            $sourceEntryId = $this->createLedgerEntry(
+                $txnId,
+                $accountKind,
+                $orderId,
+                'debit',
+                $amountInUnit
+            );
+            if (!is_numeric($sourceEntryId)) {
+                throw new \Exception("Failed to create {$accountKind} ledger entry");
+            }
+
+            // 贷方分录：平台分桶
+            $bucketEntryId = $this->createLedgerEntry(
+                $txnId,
+                'platform_master_bucket',
+                $bucketId,
+                'credit',
+                $amountInUnit
+            );
+            if (!is_numeric($bucketEntryId)) {
+                throw new \Exception('Failed to create platform_master_bucket ledger entry');
+            }
+
+            db_query("COMMIT");
+            fn_log_event('custom_wallet', $logPath, "createOnlinePaymentBucketEntry [{$processor}]: order {$orderId} processed successfully. txnId={$txnId}, bucket={$bucketId}, amount={$amountInUnit}.");
+            return true;
+
+        } catch (\Exception $e) {
+            db_query("ROLLBACK");
+            fn_log_event('custom_wallet', $logPath, "createOnlinePaymentBucketEntry [{$processor}]: ROLLBACK for order {$orderId}. Error: " . $e->getMessage());
+            return false;
+        }
+    }
+
     function sendWalletMailNotificationForAllUser($data,$email,$name,$credit_total = 0,$debit_total = 0,$total = 0) {
        
         $credit_total = 0;
